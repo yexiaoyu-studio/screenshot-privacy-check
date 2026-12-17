@@ -15,9 +15,9 @@ Windows / macOS 本地截图隐私检查器。按分享对象分级、实黑遮�
 
 ## 界面预览
 
-以下是 macOS 0.2.1 Beta 的实际界面，使用内置虚构示例，展示风险分级和实黑遮挡。
+以下是 macOS 0.2.1 Beta 的实际界面，以虚构的团队聊天和附件为例，展示风险分级与实黑遮挡。
 
-![macOS Beta 界面：左侧为虚构截图和黑色遮挡，右侧为分级风险清单](docs/images/macos-ui.jpg)
+![macOS Beta 界面：左侧为虚构团队聊天与已遮挡的邮箱，右侧为分级风险清单](docs/images/macos-ui.jpg)
 
 ## Windows 使用方法：收到截图，先做三件事
 
