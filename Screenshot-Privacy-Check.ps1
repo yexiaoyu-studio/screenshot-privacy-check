@@ -1,4 +1,4 @@
-﻿# 发截图前 · V2.1  /  Windows PowerShell 5.1 · Windows.Media.Ocr
+﻿# 发截图前 · V2.2  /  Windows PowerShell 5.1 · Windows.Media.Ocr
 # OCR text and custom words only live in the running process.
 param([switch]$SelfTest, [switch]$UiTest)
 if ($SelfTest -or $UiTest) { [Console]::OutputEncoding=[Text.Encoding]::UTF8 }
@@ -411,16 +411,45 @@ if ($SelfTest) {
 
 if ($UiTest) { [Windows.Forms.Application]::SetUnhandledExceptionMode([Windows.Forms.UnhandledExceptionMode]::ThrowException) }
 [Windows.Forms.Application]::EnableVisualStyles()
-$form = [Windows.Forms.Form]::new()
-$form.Text = '发截图前  ·  本地隐私检查 V2.1'
+# Handle the paste keystroke only in this active editor, using WinForms'
+# normal native text controls and file-dialog keyboard routing elsewhere.
+Add-Type -ReferencedAssemblies @([Windows.Forms.Form].Assembly.Location,[Drawing.Point].Assembly.Location) -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+public sealed class ScreenshotPrivacyWindow : Form {
+    public event EventHandler RequestImagePaste;
+    public static bool IsImagePaste(Keys keyData, Control focused, bool isEditorActive) {
+        if (!isEditorActive || keyData != (Keys.Control | Keys.V)) return false;
+        while (focused is ContainerControl) {
+            Control nested = ((ContainerControl)focused).ActiveControl;
+            if (nested == null || nested == focused) break;
+            focused = nested;
+        }
+        return !(focused is TextBoxBase)
+            && !(focused is ComboBox && ((ComboBox)focused).DropDownStyle != ComboBoxStyle.DropDownList);
+    }
+    public bool DispatchImagePaste(Keys keyData, Control focused, bool isEditorActive) {
+        if (!IsImagePaste(keyData, focused, isEditorActive)) return false;
+        EventHandler callback = RequestImagePaste;
+        if (callback != null) callback(this, EventArgs.Empty);
+        return true;
+    }
+    protected override bool ProcessCmdKey(ref Message message, Keys keyData) {
+        if (DispatchImagePaste(keyData, ActiveControl, ActiveForm == this && Enabled)) return true;
+        return base.ProcessCmdKey(ref message, keyData);
+    }
+}
+'@
+$form = [ScreenshotPrivacyWindow]::new()
+$form.Text = '发截图前  ·  本地隐私检查 V2.2'
 $space=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $form.ClientSize = [Drawing.Size]::new([Math]::Min(1280,$space.Width-28),[Math]::Min(780,$space.Height-58))
-$form.MinimumSize = [Drawing.Size]::new(1030,650)
+$form.MinimumSize = [Drawing.Size]::new(1080,650)
 $form.StartPosition = 'CenterScreen'
 $form.Font = [Drawing.Font]::new('Microsoft YaHei UI',10)
 $form.BackColor = [Drawing.Color]::FromArgb(245,247,250)
 $form.AllowDrop = $true
-$state = @{ Bitmap=$null; Hits=@(); Area=[Drawing.Rectangle]::Empty; Start=$null; Drag=$null; Updating=$false; Report=$null; Basis='原图'; Dirty=$false; Stale=$false; Note=''; Error=$false; Failure=''; Busy='' }
+$state = @{ Bitmap=$null; Hits=@(); Area=[Drawing.Rectangle]::Empty; Start=$null; Drag=$null; Updating=$false; Report=$null; Basis='原图'; Dirty=$false; Stale=$false; Note=''; Error=$false; Failure=''; Busy=''; ClipboardNotice=''; ClipboardFixture=$null }
 $layout = [Windows.Forms.TableLayoutPanel]::new()
 $layout.Dock = 'Fill'
 $layout.Padding = [Windows.Forms.Padding]::new(18,12,18,14)
@@ -464,8 +493,12 @@ $layout.SetColumnSpan($toolbar,2)
 $title = Add-Label $toolbar '发截图前'
 $title.Font = [Drawing.Font]::new($form.Font.FontFamily,15,[Drawing.FontStyle]::Bold)
 $title.Margin = [Windows.Forms.Padding]::new(0,4,24,0)
-$open = Add-Button $toolbar '打开图片' 92
-$demoButton = Add-Button $toolbar '虚构示例' 92
+$open = Add-Button $toolbar '打开图片' 88
+$paste = Add-Button $toolbar '粘贴截图' 92
+$paste.AccessibleDescription='也可以在主窗口按 Ctrl+V 粘贴一张剪贴板图片。'
+$pasteTip=[Windows.Forms.ToolTip]::new()
+$pasteTip.SetToolTip($paste,'从剪贴板导入图片（Ctrl+V）')
+$demoButton = Add-Button $toolbar '虚构示例' 88
 $scan = Add-Button $toolbar '重新识别' 92
 
 $clear = Add-Button $toolbar '清空图片' 92
@@ -655,6 +688,7 @@ function Update-Status {
     $has=$null -ne $state.Bitmap
     $busy=[bool]$state.Busy
     $scan.Enabled=$has -and !$busy; $clear.Enabled=$has -and !$busy; $manual.Enabled=$has -and !$busy
+    $paste.Enabled=!$busy
     $total=$state.Hits.Count
     $masked=@($state.Hits | Where-Object Mask).Count
     $export.Enabled=$masked -gt 0 -and !$state.Dirty -and !$busy
@@ -685,6 +719,10 @@ function Update-Status {
         $heading.Text='正在处理图片'
         $note.Text=''
         $status.Text=$state.Busy
+    }
+    if (!$busy -and $state.ClipboardNotice) {
+        $note.Text=$state.ClipboardNotice
+        $note.ForeColor=$tones[1]
     }
     Update-ResultCard
     $list.Invalidate()
@@ -733,6 +771,7 @@ function Use-Report($Report,[string]$Basis,[string]$Description) {
 }
 function Run-Scan {
     if (!$state.Bitmap) { return }
+    $state.ClipboardNotice=''
     Begin-Check '正在本地识别原图，请稍等。'
     try {
         $report=Get-Report $state.Bitmap (Current-Language) (Current-Words) ($scene.SelectedIndex -eq 1) $fine.Checked
@@ -748,7 +787,7 @@ function Load-Image($Bitmap) {
     $state.Bitmap=$Bitmap
     $state.Hits=@(); $state.Report=$null; $state.Drag=$null; $state.Start=$null
     $state.Area=[Drawing.Rectangle]::Empty
-    $state.Stale=$false; $state.Dirty=$false; $state.Error=$false; $state.Failure=''; $state.Busy=''
+    $state.Stale=$false; $state.Dirty=$false; $state.Error=$false; $state.Failure=''; $state.Busy=''; $state.ClipboardNotice=''
     $manual.Checked=$false
     Refresh-List
     $canvas.Refresh()
@@ -763,6 +802,70 @@ function Open-Image($Path) {
         Update-Status
         Show-Error "无法打开图片。$($_.Exception.Message)"
     } finally { $form.UseWaitCursor=$false }
+}
+function Copy-ClipboardPixels([Drawing.Image]$Original) {
+    $w=$Original.Width; $h=$Original.Height
+    if ($w -gt 16384 -or $h -gt 16384 -or ([long]$w*$h) -gt 40000000) { throw '剪贴板里的图片过大。请先在本机另存成一张较小的图片。' }
+    $bitmap=[Drawing.Bitmap]::new($w,$h)
+    try {
+        $g=[Drawing.Graphics]::FromImage($bitmap)
+        try { $g.Clear([Drawing.Color]::White); $g.DrawImageUnscaled($Original,0,0) }
+        finally { $g.Dispose() }
+        $bitmap
+    } catch { $bitmap.Dispose(); throw }
+}
+function Read-ClipboardItem($Data) {
+    if (!$Data) { return $null }
+    if ($Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop,$false)) {
+        $files=@($Data.GetData([Windows.Forms.DataFormats]::FileDrop,$false))
+        if ($files.Count -ne 1) { throw '一次只能粘贴一张图片。请只复制一个文件。' }
+        if ($files[0] -isnot [string] -or [IO.Path]::GetExtension($files[0]) -notmatch '^\.(png|jpe?g|webp|bmp|gif|tiff?)$') {
+            throw '剪贴板里的文件不是受支持的图片。请复制一张截图或图片文件。'
+        }
+        return (Read-Pixels $files[0])
+    }
+    # Some screen capture tools expose lossless image bytes as a registered PNG format.
+    if ($Data.GetDataPresent('PNG',$false)) {
+        $encoded=$Data.GetData('PNG',$false)
+        $payload=$null
+        if ($encoded -is [IO.MemoryStream] -and $encoded.Length -le 64MB) { $payload=$encoded.ToArray() }
+        elseif ($encoded -is [byte[]] -and $encoded.Length -le 64MB) { $payload=$encoded }
+        if ($payload -and $payload.Length -gt 0) {
+            $buffer=[IO.MemoryStream]::new([byte[]]$payload,$false)
+            try {
+                $img=[Drawing.Image]::FromStream($buffer,$true,$true)
+                try { return (Copy-ClipboardPixels $img) } finally { $img.Dispose() }
+            } finally { $buffer.Dispose() }
+        }
+    }
+    if ($Data.GetDataPresent([Windows.Forms.DataFormats]::Bitmap,$true)) {
+        $image=$Data.GetData([Windows.Forms.DataFormats]::Bitmap,$true)
+        if ($image -is [Drawing.Image]) {
+            try { return (Copy-ClipboardPixels $image) } finally { $image.Dispose() }
+        }
+    }
+    $null
+}
+function Paste-Image {
+    if ($state.Busy) {return}
+    $state.ClipboardNotice=''
+    try {
+        # Production activates the clipboard only after a click or Ctrl+V.
+        # Hidden UI tests inject a private DataObject and can never touch Clipboard.
+        $data=if ($UiTest) { $state.ClipboardFixture } else { [Windows.Forms.Clipboard]::GetDataObject() }
+        $image=Read-ClipboardItem $data
+        if (!$image) {
+            $state.ClipboardNotice='剪贴板里没有可用的图片。请复制一张截图后再粘贴。'
+            Update-Status
+            return
+        }
+        Load-Image $image
+    } catch {
+        $state.ClipboardNotice = if ($_.Exception -is [Runtime.InteropServices.ExternalException]) {
+            '暂时读不到剪贴板，请再试一次。'
+        } else { "无法粘贴：$($_.Exception.Message)" }
+        Update-Status
+    }
 }
 function Get-PreviewRect($Rect) {
     $area = $state.Area
@@ -789,7 +892,7 @@ $canvas.Add_Paint({
         try {
             $format.Alignment = 'Center'
             $format.LineAlignment = 'Center'
-            $g.DrawString("拖入截图或点击「打开图片」"+[Environment]::NewLine+"也可以用「虚构示例」试用",$form.Font,[Drawing.Brushes]::MidnightBlue,[Drawing.RectangleF]::new(0,0,$canvas.Width,$canvas.Height),$format)
+            $g.DrawString("拖入截图，或按 Ctrl+V 粘贴"+[Environment]::NewLine+"也可以用「虚构示例」试用",$form.Font,[Drawing.Brushes]::MidnightBlue,[Drawing.RectangleF]::new(0,0,$canvas.Width,$canvas.Height),$format)
         } finally { $format.Dispose() }
         return
     }
@@ -869,6 +972,8 @@ $scene.Add_SelectedIndexChanged({ Run-Scan })
 $languagePicker.Add_SelectedIndexChanged({ Run-Scan })
 $fine.Add_CheckedChanged({ Run-Scan })
 $keywordInput.Add_TextChanged({ if ($state.Bitmap) { $state.Dirty=$true; Update-Status } })
+$paste.Add_Click({ Paste-Image })
+$form.Add_RequestImagePaste({ Paste-Image })
 $scan.Add_Click({ Run-Scan })
 $keywordInput.Add_KeyDown({ param($sender,$event) if ($event.KeyCode -eq 'Enter') { $event.SuppressKeyPress=$true; Run-Scan } })
 $demoButton.Add_Click({
@@ -953,7 +1058,7 @@ $export.Add_Click({
         Review-Pixels $dialog.FileName
     } finally { $dialog.Dispose() }
 })
-$form.Add_FormClosed({ if ($state.Bitmap) { $state.Bitmap.Dispose() }; $reasonFont.Dispose(); $heavy.Dispose(); $resultTitle.Font.Dispose() })
+$form.Add_FormClosed({ if ($state.Bitmap) { $state.Bitmap.Dispose() }; $reasonFont.Dispose(); $heavy.Dispose(); $resultTitle.Font.Dispose(); $pasteTip.Dispose() })
 Update-Status
 
 if ($UiTest) {
@@ -1025,6 +1130,40 @@ if ($UiTest) {
         if (!$failed -or !$state.Error -or !$resultCard.Visible -or $resultTitle.Text -ne '无法打开图片') {throw 'Unreadable file did not show a failure'}
         $clear.PerformClick()
         if (!$resultCard.Visible -or $resultTitle.Text -ne '尚未开始检查') {throw 'Clear did not restore initial state'}
+        # Exercise the same action/button and dispatch as production with isolated in-memory data.
+        if (!$paste.Enabled) { throw 'Visible paste button is unavailable' }
+        $state.ClipboardFixture=[Windows.Forms.DataObject]::new()
+        $state.ClipboardFixture.SetText('Synthetic clipboard text')
+        $hold=$state.Bitmap
+        $paste.PerformClick()
+        if (!$note.Text.Contains('剪贴板里没有可用的图片') -or ![object]::ReferenceEquals($state.Bitmap,$hold)) { throw 'Text clipboard state did not preserve the current view' }
+        $v=[Windows.Forms.Keys]::Control -bor [Windows.Forms.Keys]::V
+        if ($form.DispatchImagePaste($v,$keywordInput,$true) -or $form.DispatchImagePaste($v,$canvas,$false)) { throw 'Text input or an inactive window was intercepted' }
+        $alternate=$v -bor [Windows.Forms.Keys]::Shift
+        if ($form.DispatchImagePaste($alternate,$canvas,$true)) { throw 'Ctrl+Shift+V was intercepted' }
+        $clip=New-Demo (Current-Language)
+        $state.ClipboardFixture=[Windows.Forms.DataObject]::new()
+        $state.ClipboardFixture.SetData([Windows.Forms.DataFormats]::Bitmap,$clip)
+        if (!$form.DispatchImagePaste($v,$canvas,$true) -or !$state.Report.High -or [object]::ReferenceEquals($state.Bitmap,$hold) -or $state.ClipboardNotice) { throw 'Ctrl+V bitmap paste failed' }
+        $encoded=[IO.MemoryStream]::new()
+        try {
+            $state.Bitmap.Save($encoded,[Drawing.Imaging.ImageFormat]::Png)
+            $state.ClipboardFixture=[Windows.Forms.DataObject]::new()
+            $state.ClipboardFixture.SetData('PNG',$encoded)
+            $paste.PerformClick()
+            if (!$state.Report.High -or $state.ClipboardNotice) { throw 'Direct PNG clipboard paste failed' }
+        } finally { $encoded.Dispose() }
+        $state.ClipboardFixture=[Windows.Forms.DataObject]::new()
+        $state.ClipboardFixture.SetData([Windows.Forms.DataFormats]::FileDrop,[string[]]@($testPath))
+        $paste.PerformClick()
+        if ($state.ClipboardNotice -or $state.Basis -ne '原图' -or !$state.Report.Lines -or $state.Report.High) { throw 'Copied local image file did not open' }
+        $state.ClipboardFixture=[Windows.Forms.DataObject]::new()
+        $state.ClipboardFixture.SetData([Windows.Forms.DataFormats]::FileDrop,[string[]]@($testPath,[IO.Path]::ChangeExtension($testPath,'.txt')))
+        $paste.PerformClick()
+        if (!$state.ClipboardNotice.Contains('一次只能粘贴一张图片') -or !$state.Bitmap) { throw 'Multiple-file clipboard could damage current state' }
+        $state.ClipboardFixture=$null
+        $clear.PerformClick()
+        Write-Host 'PASS isolated clipboard: text notice and current view, Ctrl+V bitmap, direct PNG, one copied PNG file, multiple-file notice, text input and inactive-window passthrough'
         Write-Host 'PASS UI: hidden form, demo, audience, click/drag, stale guard, verified export, clear; side panel idle/busy/no hits/preview no residual/reopened export no residual/no text/read error'
     } finally {
         $form.Close(); $form.Dispose()
