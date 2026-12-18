@@ -4,14 +4,23 @@ Windows / macOS 本地截图隐私检查器。按分享对象分级、实黑遮�
 
 | 平台 | 当前版本 | 怎么用 |
 | --- | --- | --- |
-| Windows | 2.2 | 解压后双击 `Start.cmd`；复制截图后按 `Ctrl+V` 或点「粘贴截图」。 |
-| macOS | 0.2.1 Beta | 解压后打开「发截图前.app」；复制截图后按 `⌘V` 或点「粘贴截图」。已在 Apple 芯片 Mac 实测，未公证。 |
+| Windows | 2.3 | 解压后双击 `Start.cmd`；复制截图后按 `Ctrl+V` 或点「粘贴截图」。 |
+| macOS | 0.2.2 Beta | 解压后打开「发截图前.app」；复制截图后按 `⌘V` 或点「粘贴截图」。仅限 Apple 芯片，临时签名，未经 Apple 公证。 |
 
 [下载应用（Releases）](https://github.com/yexiaoyu-studio/screenshot-privacy-check/releases) · [Mac 源码与构建说明](macos/) · [迭代路线图](ROADMAP.md)
 
-解压后双击 **Start.cmd**。适用 Windows 10 / 11，调用系统已有的 Windows PowerShell 5.1 与 Windows.Media.Ocr，不需要登录或联网。没有安装对应语言的 OCR 组件时，请在 Windows 语言设置里补齐。
+Windows 版适用 Windows 10 / 11，调用系统已有的 Windows PowerShell 5.1 与 Windows.Media.Ocr，不需要登录或联网。没有安装对应语言的 OCR 组件时，请在 Windows 语言设置里补齐。
 
 
+
+## 聊天截图怎么查
+
+下载对应平台的发行 ZIP。GitHub 自动生成的 Source code 只含源码。版本与验证范围见[更新记录](CHANGELOG.md)。
+
+- 两端都在本机处理。公开分享前核对标题、姓名、引用署名、客户线索、链接参数和折行末尾。普通网址默认建议遮挡，凭据等保留较高分级。自定义词在两个场景均保持高优先级。
+- Mac 可按对话布局提示头像、顶栏和两侧身份区。发现底部引用时尝试只遮冒号前的署名。橙色虚线是人工检查提示，不会自动涂黑。未定位时可开启「聊天核对」和「手动画框」。
+- Windows 利用系统 OCR 词框、相邻行和局部像素提示标题、发言人及部分带竖线的引用。请手工核对头像、两侧列表和拆成多个块的名字。没有移植 Mac 的整栏和头像选区功能。
+- 两端都可能漏掉低对比文字、不完整的引用、被截断的图像和没有明显格式的残片。确认每一处都已勾选或补画，预检后再打开导出的 PNG 核对原尺寸。仅向有权查看的人分享。
 
 ## 界面预览
 

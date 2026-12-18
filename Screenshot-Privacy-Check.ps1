@@ -1,4 +1,4 @@
-﻿# 发截图前 · V2.2  /  Windows PowerShell 5.1 · Windows.Media.Ocr
+﻿# 发截图前 · V2.3  /  Windows PowerShell 5.1 · Windows.Media.Ocr
 # OCR text and custom words only live in the running process.
 param([switch]$SelfTest, [switch]$UiTest)
 if ($SelfTest -or $UiTest) { [Console]::OutputEncoding=[Text.Encoding]::UTF8 }
@@ -56,6 +56,7 @@ function Rule($Kind,$Public,$Team,$Why,$Pattern,$TeamWhy='') {
         Rx=[regex]::new($Pattern,([Text.RegularExpressions.RegexOptions]'IgnoreCase,CultureInvariant'),[TimeSpan]::FromMilliseconds(350))}
 }
 $rules = @(
+    Rule '客户／项目线索' 1 0 '建议遮挡或确认是否获准公开。' '(?:客\s*户(?:\s*名\s*称)?|client)\s*[:=：]\s*[\w.-]+(?:\s*[-·|/]\s*[\w.-]+)*' '仅限有权参与该项目的同事。'
     Rule '邮箱' 2 1 '邮箱可直接联系或定位个人，公开前应遮挡。' '[\p{L}\p{N}._%+-]+\s*@\s*[a-z0-9.-]+\s*\.\s*[a-z]{2,}(?![a-z])' '同事是否确实需要这个地址？无关就遮掉。'
     Rule '账号' 2 1 '账号或学工号可能关联到具体个人。' '(?<![\w.])@[\w.-]+|(?:用\s*户\s*名|登\s*录\s*名|账\s*[号户]|帐\s*号|学\s*工\s*号|工\s*号|学\s*号|手\s*机\s*号|username|user(?:\s?id)?|account(?:\s?id)?|login|handle|uid|id|qq|wechat|weixin)\s*[:：=]\s*(?<value>[\p{IsCJKUnifiedIdeographs}](?:\s*(?!(?:项\s*目|部\s*门|学\s*校|电\s*话|邮\s*箱|编\s*号|标\s*签|姓\s*名)\s*[:：=])[\p{IsCJKUnifiedIdeographs}])*|[^\s,，;；]+)' '内部标识可能关联具体个人，仅按协作需要保留。'
     Rule '手机号' 2 2 '号码可直接联系个人，也可能关联其他账户。' '(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)'
@@ -145,27 +146,237 @@ function Find-TextInLanguage($Bitmap, $Language, $Markers,[bool]$Team,$Stats,[do
 
 
     $Stats.Lines=[Math]::Max([int]$Stats.Lines,[int]@($result.Lines).Count)
-    foreach ($line in $result.Lines) {
+    $rows = @(foreach ($line in $result.Lines) {
         $joined = ''
-        $words = foreach ($word in $line.Words) {
-            if ($joined) { $joined += ' ' }
-            $start = $joined.Length
-            $joined += $word.Text.Normalize([Text.NormalizationForm]::FormKC)
-            [pscustomobject]@{ Start=$start; End=$joined.Length; Box=$word.BoundingRect }
+        $lastBox = $null
+        $words = @(foreach ($word in $line.Words) {
+            $b=$word.BoundingRect
+            $token=$word.Text.Normalize([Text.NormalizationForm]::FormKC)
+            # Keep word offsets, including OCR punctuation splits within a URL.
+            if ($joined -and ($b.X-($lastBox.X+$lastBox.Width) -gt 0.27*$b.Height -or
+                ($joined -notmatch 'https?[:/]' -and $joined -notmatch 'https?$' -and
+                 $token -notmatch '^[\u3400-\u9fff:：/?&=#.-]' -and $joined -notmatch '[:/?&=#.-]$'))) { $joined += ' ' }
+            $start=$joined.Length
+            $joined+=$token
+            $lastBox=$b
+            [pscustomobject]@{Start=$start;End=$joined.Length;Box=$b}
+        })
+        if ($words.Count) {
+            $row=[pscustomobject]@{Text=$joined;Words=$words;Rect=$null}
+            $row.Rect=Get-SpanBox $row 0 $joined.Length $Bitmap $sx $sy 0
+            $row
         }
+    })
+    Find-Rows $rows $Bitmap $Markers $Team $sx $sy $Stats
+}
+function Get-SpanBox($Row,$Start,$End,$Bitmap,$sx,$sy,$Pad=4) {
+    $boxes=@($Row.Words | Where-Object { $_.Start -lt $End -and $_.End -gt $Start } | ForEach-Object Box)
+    $left=($boxes | Measure-Object X -Minimum).Minimum
+    $top=($boxes | Measure-Object Y -Minimum).Minimum
+    $right=($boxes | ForEach-Object { $_.X+$_.Width } | Measure-Object -Maximum).Maximum
+    $bottom=($boxes | ForEach-Object { $_.Y+$_.Height } | Measure-Object -Maximum).Maximum
+    [Drawing.Rectangle]::FromLTRB(
+        [Math]::Max(0,[Math]::Floor($left*$sx)-$Pad), [Math]::Max(0,[Math]::Floor($top*$sy)-$Pad),
+        [Math]::Min($Bitmap.Width,[Math]::Ceiling($right*$sx)+$Pad), [Math]::Min($Bitmap.Height,[Math]::Ceiling($bottom*$sy)+$Pad))
+}
+function Get-Parts($Item) {
+    $Item.Rect
+    if ($Item.PSObject.Properties['Tails']) { $Item.Tails }
+}
+# Source-pixel checks only. A colon inside a message is not enough.
+function Find-QuoteBar($Bitmap,$Box) {
+    $h=$Box.Height
+    if ($h -lt 8 -or $Box.Left -lt 6 -or $Box.Bottom -gt $Bitmap.Height) {return}
+    $flank=[Math]::Max(3,[int]($h*0.26))
+    $left=[Math]::Max($flank,$Box.Left-[int](1.6*$h))
+    for ($x=$Box.Left-$flank; $x -ge $left; $x--) {
+        $ok=$true
+        foreach ($t in @(0.09,0.28,0.50,0.72,0.91)) {
+            $y=$Box.Top+[int][Math]::Floor($t*$h)
+            $bg=$Bitmap.GetPixel(($x-$flank),$y).G
+            $d=[Math]::Abs([int]$Bitmap.GetPixel($x,$y).G-$bg)
+            if ($d -lt 9 -or $d -gt 130 -or [Math]::Abs([int]$Bitmap.GetPixel(($x+$flank),$y).G-$bg) -gt 9) {
+                $ok=$false; break
+            }
+        }
+        if ($ok) {return $x}
+    }
+}
 
-        $candidates=@(Find-Candidates $joined $Markers $Team)
-        foreach ($candidate in $candidates) {
-            $boxes = @($words | Where-Object { $_.Start -lt $candidate.End -and $_.End -gt $candidate.Start } | ForEach-Object { $_.Box })
-            if (!$boxes.Count) { continue }
-            $left = ($boxes | ForEach-Object X | Measure-Object -Minimum).Minimum
-            $top = ($boxes | ForEach-Object Y | Measure-Object -Minimum).Minimum
-            $right = ($boxes | ForEach-Object { $_.X+$_.Width } | Measure-Object -Maximum).Maximum
-            $bottom = ($boxes | ForEach-Object { $_.Y+$_.Height } | Measure-Object -Maximum).Maximum
-            $rect = [Drawing.Rectangle]::FromLTRB(
-                [Math]::Max(0,[Math]::Floor($left*$sx)-4), [Math]::Max(0,[Math]::Floor($top*$sy)-4),
-                [Math]::Min($Bitmap.Width,[Math]::Ceiling($right*$sx)+4), [Math]::Min($Bitmap.Height,[Math]::Ceiling($bottom*$sy)+4))
-            [pscustomobject]@{ Kind=$candidate.Kind; Level=$candidate.Level; Reason=$candidate.Reason; Text=$candidate.Text; Rect=$rect; Mask=$false }
+# Search for two isolated dots near the OCR colon. Keep the punctuation
+# and quoted body intact even when the engine emits a single word box.
+function Get-QuotePrefix($Bitmap,$Row,$Bar,$sx,$sy) {
+    $match=[regex]::Match($Row.Text,'^([^:：\r\n]{1,26})[:：](?=\s*\S)')
+    if (!$match.Success) {return}
+    $pos=$match.Groups[1].Length
+    $token=$Row.Words | Where-Object { $_.Start -le $pos -and $_.End -gt $pos } | Select-Object -First 1
+    if (!$token) {return}
+    $b=$Row.Rect
+    $h=$b.Height
+    $estimate=$sx*($token.Box.X+$token.Box.Width*($pos-$token.Start+0.5)/($token.End-$token.Start))
+    $l=[Math]::Max($b.Left+1,[int]($estimate-0.84*$h))
+    $r=[Math]::Min($b.Right-1,[int]($estimate+0.84*$h))
+    $bg=$Bitmap.GetPixel(($Bar+[int][Math]::Max(3,0.27*$h)),[int]($b.Top+$h/2)).G
+    $run=$l
+    $best=$null
+    $distance=$h
+    for ($x=$l;$x -le $r;$x++) {
+        $ink=$false
+        for ($y=$b.Top;$y -lt $b.Bottom;$y++) {
+            if ([Math]::Abs([int]$Bitmap.GetPixel($x,$y).G-$bg) -gt 14) {$ink=$true;break}
+        }
+        if ($ink) {continue}
+        if ($run -gt $l -and $x-$run -ge 1 -and $x-$run -le 0.28*$h) {
+            $mid=[int][Math]::Floor(($run+$x-1)/2)
+            $dots=0; $on=$false; $first=0; $last=0; $pixels=0
+            for ($y=$b.Top;$y -lt $b.Bottom;$y++) {
+                $dark=[Math]::Abs([int]$Bitmap.GetPixel($mid,$y).G-$bg) -gt 14
+                if ($dark) {
+                    if (!$on) {$dots++}
+                    if (!$pixels) {$first=$y}
+                    $last=$y; $pixels++
+                }
+                $on=$dark
+            }
+            $delta=[Math]::Abs($mid-$estimate)
+            if ($dots -eq 2 -and $pixels -le 0.52*$h -and $last-$first -ge 0.31*$h -and $delta -lt $distance) {
+                $best=$run; $distance=$delta
+            }
+        }
+        $run=$x+1
+    }
+    if ($null -eq $best -or $best -le $Bar+0.45*$h) {return}
+    [Drawing.Rectangle]::FromLTRB(($Bar+1),[Math]::Max(0,$b.Top-3),$best,[Math]::Min($Bitmap.Height,$b.Bottom+3))
+}
+
+function Find-ChatContext($Rows,$Bitmap,$Team,$sx,$sy,$Stats) {
+    $level=if ($Team) {0} else {1}
+    $anchors=@($Rows | Where-Object { ($_.Text -replace '\s','') -match '撤回了一条消息|^群成员[·•()（）\d]*$' })
+    $dialogs=@()
+    $hint=$false
+    $prior=$null
+    foreach ($row in $Rows) {
+        $b=$row.Rect
+        $h=$b.Height
+        if ($h -lt 8 -or $b.Bottom -ge $Bitmap.Height) {continue}
+        # A short pale stroke to the left of a line immediately under a message.
+        if ($prior -and $b.Top-$prior.Bottom -ge -0.25*$h -and $b.Top-$prior.Bottom -lt 2.6*$h -and
+            [Math]::Abs($b.Left-$prior.Left) -le 2.4*$h -and $b.Width -gt 2*$h) {
+            $bar=Find-QuoteBar $Bitmap $b
+            if ($null -ne $bar) {
+                $hint=$true
+                $rect=Get-QuotePrefix $Bitmap $row $bar $sx $sy
+                if ($rect) {
+                    [pscustomobject]@{Kind='引用署名';Level=$level;Reason='根据左侧竖线与冒号定位，请核对引文开头。';Text='引用行署名';Rect=$rect;Mask=$false}
+                } else { $Stats.QuoteCheck=$true }
+            }
+        }
+        $prior=$b
+        # Avatar beside a contrasting bubble, with a gap between them.
+        foreach ($side in @(-1,1)) {
+            $edge=if ($side -lt 0) {$b.Left} else {$b.Right}
+            $x=[int]($edge+$side*$h*2.6)
+            $y=[int]($b.Top+$h*0.5)
+            if ($x -le 0 -or $x -ge $Bitmap.Width -or $b.Bottom+$h -ge $Bitmap.Height) {continue}
+            $gap=$Bitmap.GetPixel([int]($edge+$side*1.26*$h),$y).G
+            $fill=$Bitmap.GetPixel([int]($edge+$side*0.22*$h),$y).G
+            $avatar=$Bitmap.GetPixel($x,$y).G
+            if ([Math]::Abs([int]$gap-$fill) -gt 8 -and [Math]::Abs([int]$gap-$avatar) -gt 18) {
+                $dialogs+=$b; break
+            }
+        }
+    }
+    $title=$Rows | Where-Object {
+        $_.Rect.Top -lt $Bitmap.Height*0.16 -and $_.Rect.Width -lt 0.65*$Bitmap.Width -and
+        $_.Text.Length -ge 2 -and $_.Text.Length -le 45 -and $_.Text -notmatch '^(图片|搜索|文件|消息|聊天记录|群成员|[0-9: ]+)$|https?://'
+    } | Sort-Object {$_.Rect.Height} -Descending | Select-Object -First 1
+    if (!$title) {return}
+    $group=($title.Text -replace '\s','') -match '群(?:聊)?[(（]\d+[)）]$'
+    if ($dialogs.Count -ge 2 -or ($group -and ($hint -or $anchors.Count -or $dialogs.Count)) -or
+        ($hint -and $dialogs.Count) -or ($anchors.Count -and $dialogs.Count)) {
+        $Stats.ChatCheck=$true
+        $head=Get-SpanBox $title 0 $title.Text.Length $Bitmap $sx $sy
+        [pscustomobject]@{Kind='聊天标题';Level=$level;Reason='顶栏和下方对话布局相符，核对群名、联系人和备注。';Text=$title.Text;Rect=$head;Mask=$false}
+        foreach ($b in $dialogs) {
+            $label=$Rows | Where-Object {
+                $_.Rect.Bottom -le $b.Top -and $b.Top-$_.Rect.Bottom -le 1.6*$b.Height -and
+                $_.Rect.Top -gt $head.Bottom -and $_.Rect.Height -lt 0.9*$b.Height -and
+                [Math]::Abs($_.Rect.Left-$b.Left) -lt 1.4*$b.Height -and $_.Text.Length -le 22 -and $_.Text -notmatch '[:：]'
+            } | Select-Object -Last 1
+            if ($label) {
+                $nameBox=Get-SpanBox $label 0 $label.Text.Length $Bitmap $sx $sy
+                [pscustomobject]@{Kind='疑似发言人';Level=$level;Reason='气泡上方的小字，核对是否为署名。';Text=$label.Text;Rect=$nameBox;Mask=$false}
+            }
+        }
+    }
+}
+
+function Find-Rows($Rows,$Bitmap,$Markers,$Team,$sx,$sy,$Stats) {
+    $ordered=@($Rows | Sort-Object {$_.Rect.Top})
+    Find-ChatContext $ordered $Bitmap $Team $sx $sy $Stats
+    $used=@{}
+    $noticeY=0
+    foreach ($r in $ordered) {
+        if (($r.Text -replace ' ','') -match '撤回了一条消息' -and
+            [Math]::Abs($r.Rect.Left+$r.Rect.Width/2-$Bitmap.Width/2) -lt 0.09*$Bitmap.Width) { $noticeY=$r.Rect.Top }
+    }
+    for ($i=0;$i -lt $ordered.Count;$i++) {
+        $row=$ordered[$i]
+        $box=$row.Rect
+        $urls=[regex]::Matches($row.Text,'(?i)https?\s*:\s*/\s*/\s*[a-z0-9\[][a-z0-9._~:/?#\[\]@!$&''()*+,;=%-]*')
+        foreach ($url in $urls) {
+            $end=$url.Index+$url.Length
+            $value=$url.Value -replace ' ',''
+            $head=Get-SpanBox $row $url.Index $end $Bitmap $sx $sy
+            $last=$box
+            $tails=@()
+            for ($j=$i+1;$end -eq $row.Text.Length -and $j -lt $ordered.Count;$j++) {
+                $next=$ordered[$j]
+                $b=$next.Rect
+                $h=$last.Height
+                $gap=$b.Top-$last.Bottom
+                if ($gap -gt 0.68*$h) { break }
+                if ($b.Top -lt $last.Top+0.45*$h) { continue }
+                if ([Math]::Abs($b.Left-$box.Left) -gt 0.8*$h) { continue }
+                $boundary=$value -match '[/?&=#%_-]$'
+                if ($used[$j] -or $gap -lt -0.18*$h -or $b.Height -lt 0.65*$h -or $b.Height -gt 1.45*$h -or
+                    $b.Right -gt $box.Right+$h -or ($last.Width -lt 0.78*$box.Width -and !$boundary) -or
+                    $next.Text -notmatch '^(?!https?:)[a-z0-9._~/?#%=&+:-]+$' -or
+                    (!$boundary -and $next.Text -notmatch '^[-_/?#%=&]' -and
+                     !($value -match "^https?://[^/]+/" -and $next.Text -match '[-_/?#%=&.]') -and
+                     !($value -match "^https?://[^/]+/" -and $value.Length -ge 24 -and $next.Text.Length -ge 6 -and $last.Width -ge 10*$h))) { break }
+                $tails+=Get-SpanBox $next 0 $next.Text.Length $Bitmap $sx $sy
+                $value+=$next.Text
+                $used[$j]=$true
+                $last=$b
+            }
+            $level=if ($Team) {0} else {1}
+            $why='网址可能包含分享参数，请核对折行末尾和公开范围。'
+            foreach ($m in (Find-Candidates $value $Markers $Team)) {
+                if ($m.Kind -ne '路径' -and $m.Level -ge $level -and $m.Level -gt 0) {
+                    $level=$m.Level
+                    $why=$m.Kind+'：'+$m.Reason
+                }
+            }
+            [pscustomobject]@{Kind='网址';Level=$level;Reason=$why;Text=$value;Rect=$head;Tails=$tails;Mask=$false}
+        }
+        $candidates=@(Find-Candidates $row.Text $Markers $Team)
+        if (!$Team) {
+            foreach ($m in [regex]::Matches($row.Text,'[“「"]\s*([^”」"\n]{1,24})[”」"]\s*撤\s*回\s*了\s*一\s*条\s*消\s*息|姓\s*名\s*[:：=]\s*([\u3400-\u9fff]{2,4})(?![\u3400-\u9fff])')) {
+                $g=if ($m.Groups[1].Success) {$m.Groups[1]} else {$m.Groups[2]}
+                $candidates+=[pscustomobject]@{Kind='姓名／昵称';Level=1;Reason='撤回通知或姓名字段可能标明个人身份。';Text=$g.Value;Start=$g.Index;End=$g.Index+$g.Length}
+            }
+            if ($box.Top -lt $noticeY -and [Math]::Abs($box.Left+$box.Width/2-$Bitmap.Width/2) -lt 0.09*$Bitmap.Width -and
+                $box.Top+$box.Height/2 -lt 0.16*$Bitmap.Height -and
+                $row.Text -match '^(?!(?:聊天记录|文件传输|消息列表|工作群|星期[一二三四五六日])$)[\u3400-\u9fff]{2,4}$') {
+                $candidates+=[pscustomobject]@{Kind='聊天标题';Level=1;Reason='顶部居中短标题及撤回通知，可能是昵称。';Text=$row.Text;Start=0;End=$row.Text.Length}
+            }
+        }
+        foreach ($c in $candidates) {
+            if (@($urls | Where-Object {$c.Start -ge $_.Index -and $c.End -le $_.Index+$_.Length}).Count) { continue }
+            if ($used[$i] -and $c.Kind -eq '路径') { continue }
+            $rect=Get-SpanBox $row $c.Start $c.End $Bitmap $sx $sy
+            [pscustomobject]@{Kind=$c.Kind;Level=$c.Level;Reason=$c.Reason;Text=$c.Text;Rect=$rect;Mask=$false}
         }
     }
 }
@@ -175,7 +386,7 @@ function Get-Report($Bitmap,$Language,[string[]]$Keywords,[bool]$Team=$false,[bo
     $english = $languages | Where-Object LanguageTag -like 'en-*' | Select-Object -First 1
     if ($english -and $Language.LanguageTag -notlike 'en-*') { $passes = @($english,$Language) }
     $markers = @(New-Markers $Keywords)
-    $stats=@{Lines=0}
+    $stats=@{Lines=0;QuoteCheck=$false;ChatCheck=$false}
     $scales = @(1.0)
     $maxEdge=[Math]::Max($Bitmap.Width,$Bitmap.Height)
     if ($Fine -and $maxEdge -lt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension * 0.9) {
@@ -194,6 +405,7 @@ function Get-Report($Bitmap,$Language,[string[]]$Keywords,[bool]$Team=$false,[bo
         $duplicate=$false
         foreach ($other in $found) {
             if ($other.Rect.Bottom -lt $hit.Rect.Top -or $other.Rect.Top -gt $hit.Rect.Bottom) { continue }
+            if (($hit.Kind -eq '网址') -ne ($other.Kind -eq '网址')) { continue }
             $inter = [Drawing.Rectangle]::Intersect($other.Rect,$hit.Rect)
             $sizeA=$other.Rect.Width*$other.Rect.Height
             $sizeB=$hit.Rect.Width*$hit.Rect.Height
@@ -202,6 +414,7 @@ function Get-Report($Bitmap,$Language,[string[]]$Keywords,[bool]$Team=$false,[bo
             $sameBox=$area -ge 0.64*[Math]::Max($sizeA,$sizeB)
             if (($hit.Kind -eq $other.Kind -and ($sameBox -or $hit.Text -eq $other.Text)) -or
                 ($hit.Level -lt $other.Level -and ($sameBox -or ($hit.Level -eq 0 -and $sizeA -gt $sizeB)))) {
+                if ($hit.Kind -eq '网址') { $other.Tails+=@($hit.Tails) }
                 if ($sameBox) { $other.Rect=[Drawing.Rectangle]::Union($other.Rect,$hit.Rect) }
                 $duplicate=$true
                 break
@@ -209,8 +422,19 @@ function Get-Report($Bitmap,$Language,[string[]]$Keywords,[bool]$Team=$false,[bo
         }
         if (!$duplicate) { $found.Add($hit) }
     }
+    $links=@($found.ToArray() | Where-Object Kind -eq '网址')
+    foreach ($path in @($found.ToArray() | Where-Object Kind -eq '路径')) {
+        foreach ($link in $links) {
+            foreach ($part in (Get-Parts $link)) {
+                $common=[Drawing.Rectangle]::Intersect($part,$path.Rect)
+                if ($common.Width -gt 0.85*$path.Rect.Width -and $common.Height -gt 0.7*$path.Rect.Height) {
+                    [void]$found.Remove($path)
+                }
+            }
+        }
+    }
     $hits=@($found.ToArray() | Sort-Object @{Expression='Level';Descending=$true},@{Expression={$_.Rect.Top}},@{Expression={$_.Rect.Left}})
-    [pscustomobject]@{Hits=$hits; Lines=$stats.Lines; Team=$Team; Passes=$passes.Count*$scales.Count;
+    [pscustomobject]@{Hits=$hits; Lines=$stats.Lines; QuoteCheck=$stats.QuoteCheck; ChatCheck=$stats.ChatCheck; Team=$Team; Passes=$passes.Count*$scales.Count;
         High=@($hits | Where-Object Level -eq 2).Count
         Mid=@($hits | Where-Object Level -eq 1).Count
         Low=@($hits | Where-Object Level -eq 0).Count}
@@ -236,7 +460,7 @@ function New-Redaction($Bitmap, $Masks) {
             $graphics.Clear([Drawing.Color]::White)
             $graphics.DrawImageUnscaled($Bitmap,0,0)
             foreach ($hit in $Masks) {
-                if ($hit.Mask) { $graphics.FillRectangle([Drawing.Brushes]::Black,$hit.Rect) }
+                if ($hit.Mask) { foreach ($part in (Get-Parts $hit)) { $graphics.FillRectangle([Drawing.Brushes]::Black,$part) } }
             }
         } finally { $graphics.Dispose() }
         $output
@@ -281,7 +505,6 @@ if (!$language) { $language = $languages | Select-Object -First 1 }
 
 
 if ($SelfTest) {
-
     function Get-SyntheticHash([string]$File) {
         $algorithm=[Security.Cryptography.SHA256]::Create()
         $inputStream=[IO.File]::OpenRead($File)
@@ -441,7 +664,7 @@ public sealed class ScreenshotPrivacyWindow : Form {
 }
 '@
 $form = [ScreenshotPrivacyWindow]::new()
-$form.Text = '发截图前  ·  本地隐私检查 V2.2'
+$form.Text = '发截图前  ·  本地隐私检查 V2.3'
 $space=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $form.ClientSize = [Drawing.Size]::new([Math]::Min(1280,$space.Width-28),[Math]::Min(780,$space.Height-58))
 $form.MinimumSize = [Drawing.Size]::new(1080,650)
@@ -619,11 +842,29 @@ function Get-ResultCard {
         '副本复查' { '复查完成' }
         default { '检查完成' }
     }
+    if ($state.Basis -ne '原图') {
+        $covers=@(foreach ($item in $state.Hits) { if ($item.Mask) { Get-Parts $item } })
+        foreach ($link in $state.Links) {
+            $touch=$false
+            $missing=$false
+            foreach ($part in (Get-Parts $link)) {
+                $full=$false
+                foreach ($cover in $covers) {
+                    if ($cover.IntersectsWith($part)) { $touch=$true }
+                    if ($cover.Contains($part)) { $full=$true }
+                }
+                if (!$full) { $missing=$true }
+            }
+            if ($touch -and $missing) { return @('网址可能只遮住了一部分','请核对每行尾部，无格式残片可能无法再次识别。','caution') }
+        }
+    }
+    if ($r.QuoteCheck -or $state.QuoteCheck) { return @('请核对引用署名','竖线后的署名边界不清，请在冒号前手动画框，保留引文。','caution') }
+    if ($r.ChatCheck -or $state.ChatCheck) { return @('请核对聊天区域','检查顶栏、头像、气泡上方和引用署名。只向获授权者分享。','caution') }
     if (!$r.Lines) { return @("$phase，未识别到文字",'这不表示图片安全，请看一遍小字、头像、二维码和遮挡边缘。','caution') }
     if (!$r.High -and !$r.Mid) {
-        if ($r.Low) {return @("$phase，未发现明显隐私风险",'下方是可保留项。仍请按实际分享对象人工核对。','pass')}
+        if ($r.Low) {return @("$phase，未发现明显隐私风险",'残片可能无法识别，请核对网址尾部、昵称和客户标题。','pass')}
         $name=if ($state.Basis -eq '原图') {'检查完成，未发现明显隐私风险'} else {"$phase，未发现明显残留风险"}
-        return @($name,'已识别到文字，本地规则未命中。发送前仍请人工核对。','pass')
+        return @($name,'请核对网址尾部、昵称和客户标题，必要时添加自定义词。','pass')
     }
 }
 function Update-ResultCard {
@@ -674,7 +915,7 @@ $list.Add_DrawItem({
     $checkState=if ($item.Mask) {[Windows.Forms.VisualStyles.CheckBoxState]::CheckedNormal} else {[Windows.Forms.VisualStyles.CheckBoxState]::UncheckedNormal}
     [Windows.Forms.CheckBoxRenderer]::DrawCheckBox($g,[Drawing.Point]::new(10,$y+11),$checkState)
     $tone=if ($item.Mask -or $item.Level -lt 0) {$muted} else {$tones[$item.Level]}
-    $tag=if ($item.Mask) {'已遮挡'} elseif ($item.Level -lt 0) {'手动选区'} else {$levels[$item.Level]}
+    $tag=if ($item.Mask) {'已选遮挡'} elseif ($item.Level -lt 0) {'手动选区'} else {$levels[$item.Level]}
     [Windows.Forms.TextRenderer]::DrawText($g,$tag,$heavy,[Drawing.Rectangle]::new(34,$y+3,66,28),$tone,$tf)
     $desc=if ($item.Mask) {$item.Kind} else {$item.Kind+'  ·  '+$item.Text}
     [Windows.Forms.TextRenderer]::DrawText($g,$desc,$form.Font,[Drawing.Rectangle]::new(101,$y+3,$w-109,28),$ink,$tf)
@@ -713,7 +954,7 @@ function Update-Status {
         if ($state.Dirty) { $note.Text='识别条件已改变。按回车或点「重新识别」更新。'; $note.ForeColor=$tones[1] }
         if ($state.Error) { $heading.Text='没有新的检查结果'; $note.Text='下方选区可能来自上一次检查。'; $note.ForeColor=$muted }
         $read=if ($rep) {"读到约 $($rep.Lines) 行  ·  "} else {''}
-        $status.Text=$read+"已遮挡 $masked 项  ·  "+$state.Note+[Environment]::NewLine+'本地 OCR 可能漏掉小字、头像、二维码和上下文。请人工检查画面，尤其是遮挡边缘。'
+        $status.Text=$read+"已选遮挡 $masked 项  ·  "+$state.Note+[Environment]::NewLine+'请核对标题、头像、引用署名和二维码。灰字、碎片和遮挡边缘可能漏检。'
     }
     if ($busy) {
         $heading.Text='正在处理图片'
@@ -733,7 +974,7 @@ function Refresh-List {
     try {
         $list.Items.Clear()
         foreach ($h in $state.Hits) {
-            $tag=if ($h.Mask) {'已遮挡'} elseif ($h.Level -lt 0) {'手动'} else {$levels[$h.Level]}
+            $tag=if ($h.Mask) {'已选遮挡'} elseif ($h.Level -lt 0) {'手动'} else {$levels[$h.Level]}
             $label=if ($h.Mask) { $h.Kind } else { $h.Kind+' '+$h.Text }
             [void]$list.Items.Add("$tag $label  $($h.Reason)")
         }
@@ -752,6 +993,8 @@ function Set-Mask([int]$Index) {
 function Current-Language { $languages | Where-Object LanguageTag -eq $languagePicker.SelectedItem | Select-Object -First 1 }
 function Current-Words { $keywordInput.Text -split '[,，;\r\n；]+' }
 function Use-Report($Report,[string]$Basis,[string]$Description) {
+    if ($Basis -eq '原图') { $state.Links=@($Report.Hits | Where-Object Kind -eq '网址') }
+    if ($Basis -eq '原图') { $state.QuoteCheck=$Report.QuoteCheck; $state.ChatCheck=$Report.ChatCheck }
     $next=@($Report.Hits)
     $selected=@($state.Hits | Where-Object Mask)
     # Copy to presentation objects: later checkbox changes cannot rewrite a completed report.
@@ -784,6 +1027,7 @@ function Run-Scan {
 }
 function Load-Image($Bitmap) {
     if ($state.Bitmap) { $state.Bitmap.Dispose() }
+    $state.Links=@(); $state.QuoteCheck=$false; $state.ChatCheck=$false
     $state.Bitmap=$Bitmap
     $state.Hits=@(); $state.Report=$null; $state.Drag=$null; $state.Start=$null
     $state.Area=[Drawing.Rectangle]::Empty
@@ -905,15 +1149,17 @@ $canvas.Add_Paint({
     $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(38,109,223),2)
     try {
         foreach ($hit in $state.Hits) {
-            if ($hit.Mask) { $g.FillRectangle([Drawing.Brushes]::Black,(Get-PreviewRect $hit.Rect)) }
+            if ($hit.Mask) { foreach ($part in (Get-Parts $hit)) { $g.FillRectangle([Drawing.Brushes]::Black,(Get-PreviewRect $part)) } }
         }
         for ($n=0; $n -lt $state.Hits.Count; $n++) {
             $hit=$state.Hits[$n]
             if ($hit.Mask) {continue}
-            $rect=Get-PreviewRect $hit.Rect
+            foreach ($part in (Get-Parts $hit)) {
+            $rect=Get-PreviewRect $part
             $pen.Color=if ($hit.Level -lt 0) {$ink} else {$tones[$hit.Level]}
             $pen.Width=if ($n -eq $list.SelectedIndex) {3} elseif ($hit.Level -eq 0) {1} else {2}
             $g.DrawRectangle($pen,$rect.X,$rect.Y,$rect.Width,$rect.Height)
+            }
         }
         if ($state.Drag) { $g.FillRectangle([Drawing.Brushes]::Black,(Get-PreviewRect $state.Drag)) }
     } finally { $pen.Dispose() }
@@ -931,9 +1177,10 @@ $canvas.Add_MouseDown({
     $target = -1
     $smallest = [double]::PositiveInfinity
     for ($i=0;$i -lt $state.Hits.Count;$i++) {
-        $rect = $state.Hits[$i].Rect
+        foreach ($rect in (Get-Parts $state.Hits[$i])) {
         $area = $rect.Width*$rect.Height
         if ($rect.Contains([int]$point.X,[int]$point.Y) -and $area -le $smallest) { $target=$i; $smallest=$area }
+        }
     }
     if ($target -ge 0) { Set-Mask $target }
 })

@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 struct Mark: Identifiable, Equatable {
     var id = UUID()
+    var tails: [CGRect] = []
+    var boxes: [CGRect] { [rect] + tails }
     var rect: CGRect
     var hitID: UUID?
 }
@@ -37,6 +39,37 @@ struct SidebarCard: Equatable {
     @Published var drawing = false
     private var task: Task<Void,Never>?
     private var generation = UUID()
+    @Published var manualChat = false
+    @Published private(set) var quoteChecks = [CGRect]()
+    @Published private(set) var groupNotice: String?
+    @Published private(set) var groupHeader: Finding?
+    var needsGroupHeader: Bool {
+        groupHeader == nil && (manualChat || groupNotice != nil) && image != nil
+    }
+    @Published private(set) var sideAreas = [Finding]()
+    private func rememberLayout(_ scan:Review) {
+        quoteChecks=scan.quoteChecks
+        groupHeader = scan.findings.first { $0.kind=="群标题整行" || $0.kind=="群聊标题" || $0.kind=="聊天联系人／备注名" }
+        sideAreas = scan.findings.filter { ["会话列表区","群成员区"].contains($0.kind) }
+        guard scan.groupLayout else { groupNotice=nil; return }
+        if groupHeader?.kind=="聊天联系人／备注名" {
+            groupNotice="请核对备注、左侧会话列表、双方头像和正文中的身份线索。"
+            return
+        }
+        if scan.findings.contains(where:{$0.kind=="聊天头像"}) {
+            groupNotice="请逐行核对灰色署名、头像、昵称和引用。仅向获授权者分享。"
+            return
+        }
+        let left = sideAreas.contains { $0.kind == "会话列表区" }
+        let right = sideAreas.contains { $0.kind == "群成员区" }
+        let status = (left ? "左栏有选区" : "未划出左侧会话区") + "，" + (right ? "右栏有选区" : "未划出右侧成员区")
+        groupNotice = status + "。请核对头像、群名、发言人、引用和预览中的重复姓名，必要时手动画框。正文需另审，仅向获授权者分享。"
+    }
+    func maskSideAreas() {
+        guard busy == nil else { return }
+        for area in sideAreas where !selected(area) { toggle(area) }
+    }
+    private var originalLinks = [Finding]()
     private var sourceURL: URL?
 
     var card: SidebarCard {
@@ -46,23 +79,37 @@ struct SidebarCard: Equatable {
         if dirty { return SidebarCard(title:"需要重新检查", detail:"敏感词已修改。按回车或点「重新识别」。", tone:.caution, icon:"arrow.clockwise") }
         if stale { return SidebarCard(title:"遮挡选区已更新", detail:"预检会重新识别遮挡后的像素，不写文件。", tone:.idle, icon:"square.dashed") }
         guard let review else { return SidebarCard(title:"等待检查", detail:"点「重新识别」开始。", tone:.idle, icon:"magnifyingglass") }
+        if basis != .original && originalLinks.contains(where: { $0.partiallyCovered(by:masks.flatMap(\.boxes)) }) {
+            return SidebarCard(title:"网址可能只遮住了一部分",detail:"请核对每行尾部。没有格式的残片可能无法再次识别。",tone:.caution,icon:"eye")
+        }
+        if manualChat || groupNotice != nil || review.groupLayout || !quoteChecks.isEmpty {
+            return SidebarCard(title:basis.finished+"，请核对群聊身份信息",detail:"必须遮挡 \(review.high) 项 · 建议遮挡 \(review.medium) 项。区域建议不代表逐名识别。", tone:review.high>0 ? .danger : .caution, icon:"eye")
+        }
+        if review.checkHeader && review.high == 0 {
+            return SidebarCard(title:"请人工核对聊天顶栏",detail:"识别到对话布局，未能确认联系人或备注名是否已遮全。",tone:.caution,icon:"eye")
+        }
         if review.lines == 0 {
             return SidebarCard(title:basis.finished+"，未识别到文字", detail:"不代表图片安全。请人工核对小字、头像、二维码和遮挡边缘。", tone:.caution, icon:"text.viewfinder")
         }
         if review.high > 0 {
             let t = basis == .original ? "有 \(review.high) 项必须遮挡" : "还剩 \(review.high) 项必须遮挡"
-            return SidebarCard(title:t, detail:"建议补遮后再分享。点击条目或预览框切换遮挡。", tone:.danger, icon:"exclamationmark.shield")
+            return SidebarCard(title:t, detail:"建议补遮后再分享，并核对聊天顶栏。", tone:.danger, icon:"exclamationmark.shield")
         }
         if review.medium > 0 {
             return SidebarCard(title:"有 \(review.medium) 项建议遮挡", detail:"请核对这些信息是否需要给接收人看。", tone:.caution, icon:"exclamationmark.triangle")
         }
         let t = basis == .original ? "检查完成，未发现明显隐私风险" : basis.finished+"，未发现明显残留风险"
-        let detail = review.low > 0 ? "下方仅有可保留项。仍请按实际分享对象人工核对。" : "已识别到文字，本地规则未命中。发送前仍请人工核对。"
+        if basis != .original {
+            return SidebarCard(title:t, detail:"残片可能无法识别。请逐行核对网址尾部、昵称和客户标题。", tone:.caution, icon:"eye")
+        }
+        let detail = review.low > 0 ? "下方仅有可保留项。仍请按实际分享对象人工核对。" : "请核对聊天顶栏、网址和客户标题，必要时添加自定义词。"
         return SidebarCard(title:t, detail:detail, tone:.pass, icon:"checkmark.circle")
     }
     var mayExport: Bool { !masks.isEmpty && !dirty && busy == nil && error == nil }
     func clear() {
         task?.cancel(); generation = UUID()
+        manualChat=false; quoteChecks=[]; groupHeader=nil; groupNotice=nil; sideAreas=[]
+        originalLinks = []
         image = nil; review = nil; sourceURL = nil; exportLabel = nil
         label = ""; words = ""; masks = []; error = nil; busy = nil; clipboardNotice = nil
         dirty = false; stale = false; drawing = false; basis = .original
@@ -116,6 +163,8 @@ struct SidebarCard: Equatable {
                     return (data,try Detector.review(data,audience:config,words:keys))
                 }.value
                 guard let self, self.generation == ticket else { return }
+                self.rememberLayout(result.1)
+                self.originalLinks = result.1.findings.filter { $0.kind == "网址" }
                 self.image = result.0; self.review = result.1; self.label = name; self.sourceURL = url
                 self.busy = nil
             } catch {
@@ -135,7 +184,7 @@ struct SidebarCard: Equatable {
     }
     func preview() {
         guard let image, !masks.isEmpty, busy == nil else { return }
-        process(image, covers: masks.map(\.rect), save: nil, phase: .preview)
+        process(image, covers: masks.flatMap(\.boxes), save: nil, phase: .preview)
     }
     func export(_ url: URL) {
         guard let image, mayExport else { return }
@@ -143,7 +192,7 @@ struct SidebarCard: Equatable {
             error = "不能覆盖原图。请选择新的文件名。"
             return
         }
-        process(image, covers: masks.map(\.rect), save: url, phase: .exported)
+        process(image, covers: masks.flatMap(\.boxes), save: url, phase: .exported)
     }
     private func process(_ image: PixelImage, covers: [CGRect], save: URL?, phase: Basis) {
         let audience = audience, keys = Detector.keywords(words)
@@ -179,12 +228,13 @@ struct SidebarCard: Equatable {
                 self.review = review; self.basis = phase; self.stale = false; self.dirty = false
                 // Re-associate prior masks with corresponding OCR geometry after scanning the original.
                 if phase == .original {
+                    self.rememberLayout(review)
+                    self.originalLinks = review.findings.filter { $0.kind == "网址" }
                     self.masks = self.masks.map { mark in
                         guard mark.hitID != nil else { return mark }
                         var mark = mark
                         mark.hitID = review.findings.first { hit in
-                            let overlap = hit.rect.intersection(mark.rect)
-                            return !overlap.isNull && overlap.width*overlap.height > 0.76*hit.rect.width*hit.rect.height
+                            hit.boxes == mark.boxes
                         }?.id ?? mark.hitID
                         return mark
                     }
@@ -199,13 +249,13 @@ struct SidebarCard: Equatable {
     func toggle(_ hit: Finding) {
         guard busy == nil else { return }
         if let i = masks.firstIndex(where: {$0.hitID == hit.id}) { masks.remove(at:i) }
-        else { masks.append(Mark(rect:hit.rect,hitID:hit.id)) }
+        else { masks.append(Mark(tails:hit.tails,rect:hit.rect,hitID:hit.id)) }
         stale = true
     }
     func maskHitLevels(_ pass: (Risk)->Bool) {
         guard busy == nil else { return }
         for h in review?.findings ?? [] where pass(h.risk) && !selected(h) {
-            masks.append(Mark(rect:h.rect,hitID:h.id))
+            masks.append(Mark(tails:h.tails,rect:h.rect,hitID:h.id))
             stale = true
         }
     }

@@ -61,7 +61,7 @@ struct PrivacyWindow: View {
             HStack(spacing:9) {
                 Image(systemName:"viewfinder.rectangular").font(.title3.weight(.semibold)).foregroundStyle(Color.accentColor)
                 Text("发截图前").font(.system(size:19,weight:.semibold))
-                Text("MAC BETA").font(.system(size:9,weight:.semibold,design:.monospaced))
+                Text("Mac Beta 0.2.2").font(.system(size:9,weight:.semibold,design:.monospaced))
                     .padding(.horizontal,6).padding(.vertical,4)
                     .background(Color.accentColor.opacity(0.12),in:Capsule()).foregroundStyle(.secondary)
                     .accessibilityHidden(true)
@@ -105,6 +105,10 @@ struct PrivacyWindow: View {
                     .onSubmit { applyDraft(); model.scanOriginal() }
             }
             Spacer(minLength:8)
+            Toggle("聊天核对",isOn:$model.manualChat)
+                .toggleStyle(.switch).controlSize(.mini)
+                .disabled(model.image == nil)
+                .help("未识别出聊天时，显示人工核对提示")
             Toggle("手动画框",isOn:$model.drawing)
                 .toggleStyle(.switch).controlSize(.mini)
                 .disabled(model.image == nil)
@@ -132,19 +136,31 @@ struct PrivacyWindow: View {
                         .accessibilityLabel("待检查图片")
                     ForEach(model.review?.findings ?? []) { hit in
                         if !model.selected(hit) {
-                            let box = display(hit.rect, in:rect)
-                            Button { model.toggle(hit) } label: {
-                                FindingOutline(risk: hit.risk)
+                            ForEach(hit.boxes.indices, id: \.self) { index in
+                                let box = display(hit.boxes[index], in:rect)
+                                Button { model.toggle(hit) } label: {
+                                    FindingOutline(risk: hit.risk)
+                                }
+                                .buttonStyle(.plain).frame(width:box.width,height:box.height)
+                                .position(x:box.midX,y:box.midY)
+                                .help(hit.risk.label + "：" + hit.kind)
+                                .disabled(model.busy != nil)
                             }
-                            .buttonStyle(.plain).frame(width:box.width,height:box.height)
-                            .position(x:box.midX,y:box.midY)
-                            .help(hit.risk.label + "：" + hit.kind)
-                            .disabled(model.busy != nil)
                         }
                     }
+                    ForEach(model.quoteChecks.indices,id:\.self) { index in
+                        let area=display(model.quoteChecks[index],in:rect)
+                        Rectangle().stroke(Color.orange,style:StrokeStyle(lineWidth:2,dash:[5,3]))
+                            .frame(width:area.width,height:area.height)
+                            .position(x:area.midX,y:area.midY).allowsHitTesting(false)
+                    }
                     ForEach(model.masks) { mark in
-                        let box = display(mark.rect,in:rect)
-                        Rectangle().fill(.black).frame(width:box.width,height:box.height).position(x:box.midX,y:box.midY)
+                        ForEach(mark.boxes.indices, id: \.self) { index in
+                            let box = display(mark.boxes[index],in:rect)
+                            Rectangle().fill(.black).frame(width:box.width,height:box.height)
+                                .position(x:box.midX,y:box.midY)
+                                .onTapGesture { model.remove(mark) }
+                        }
                     }
                     if model.drawing {
                         Rectangle().fill(Color.clear).contentShape(Rectangle())
@@ -214,6 +230,19 @@ struct PrivacyWindow: View {
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
+            if let hit=model.groupHeader {
+                Button(model.selected(hit) ? "取消标题遮挡" : "遮挡"+hit.kind) {
+                    model.toggle(hit)
+                }.buttonStyle(.borderedProminent).disabled(model.busy != nil)
+            } else if model.needsGroupHeader {
+                HStack {
+                    Label("群名未能定位",systemImage:"exclamationmark.triangle.fill")
+                        .font(.headline).foregroundStyle(.orange)
+                    Spacer()
+                    Button(model.drawing ? "结束画框" : "手动画框补遮") { model.drawing.toggle() }
+                        .disabled(model.busy != nil)
+                }
+            }
             if let notice = model.clipboardNotice {
                 HStack(alignment:.top,spacing:8) {
                     Image(systemName:"clipboard").foregroundStyle(Color.orange)
@@ -226,6 +255,30 @@ struct PrivacyWindow: View {
                 .padding(11).background(Color.orange.opacity(0.12),in:RoundedRectangle(cornerRadius:8))
             }
             resultCard
+            if model.manualChat && model.groupNotice == nil {
+                Text("请核对群名、头像、小字署名、括号昵称和引用。开启「手动画框」逐处补遮，再预检。")
+                    .font(.callout).fixedSize(horizontal:false,vertical:true).padding(8)
+                    .background(Color.orange.opacity(0.15),in:RoundedRectangle(cornerRadius:7))
+            }
+            if !model.quoteChecks.isEmpty {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("引用署名边界不清").font(.headline)
+                    Text("橙色虚线仅作提示。请在竖线后手动遮住署名，保留引文。")
+                        .font(.caption).fixedSize(horizontal:false,vertical:true)
+                    Button(model.drawing ? "结束画框" : "补画引用署名") { model.drawing.toggle() }
+                        .disabled(model.busy != nil)
+                }.padding(8).background(Color.orange.opacity(0.15),in:RoundedRectangle(cornerRadius:7))
+            }
+            if let note=model.groupNotice {
+                VStack(alignment:.leading,spacing:6) {
+                    Text(note).font(.caption).fixedSize(horizontal:false,vertical:true)
+                    if !model.sideAreas.isEmpty {
+                        Button(model.sideAreas.count == 2 ? "一键遮挡两侧身份区" : "遮挡已定位的侧栏") {
+                            model.maskSideAreas()
+                        }.disabled(model.busy != nil || model.sideAreas.allSatisfy { model.selected($0) })
+                    }
+                }.padding(9).background(Color.orange.opacity(0.10),in:RoundedRectangle(cornerRadius:7))
+            }
             if let filename = model.exportLabel {
                 VStack(alignment:.leading,spacing:3) {
                     Label("已导出 \(filename)",systemImage:"square.and.arrow.down").font(.caption.weight(.semibold)).lineLimit(1)
@@ -303,7 +356,7 @@ struct PrivacyWindow: View {
                         .foregroundStyle(masked ? Color.accentColor : .secondary).padding(.top,1)
                     VStack(alignment:.leading,spacing:5) {
                         HStack(spacing:7) {
-                            Text(masked ? "已遮挡" : hit.risk.label)
+                            Text(masked ? "已选遮挡" : hit.risk.label)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(masked ? Color.secondary : hit.risk.tint)
                             Text(hit.kind).font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -315,7 +368,7 @@ struct PrivacyWindow: View {
                 }.padding(.vertical,10).frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(masked ? "已遮挡的\(hit.kind)" : "\(hit.risk.label)：\(hit.kind)")
+            .accessibilityLabel(masked ? "已选遮挡的\(hit.kind)" : "\(hit.risk.label)：\(hit.kind)")
             .accessibilityHint("点按切换遮挡")
             Divider()
         }
@@ -426,7 +479,7 @@ struct PasteShortcutBridge: NSViewRepresentable {
 struct PrivacyGUI: App {
     @StateObject private var model = ReviewModel()
     var body: some Scene {
-        WindowGroup("发截图前") { PrivacyWindow(model:model) }
+        WindowGroup("发截图前 · Mac Beta 0.2.2") { PrivacyWindow(model:model) }
             .defaultSize(width:1070,height:685)
     }
 }
